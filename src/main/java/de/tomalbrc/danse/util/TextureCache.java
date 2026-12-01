@@ -2,10 +2,13 @@ package de.tomalbrc.danse.util;
 
 import com.google.common.collect.ImmutableList;
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import de.tomalbrc.danse.Danse;
 import it.unimi.dsi.fastutil.booleans.BooleanArrayList;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.ItemStack;
@@ -15,6 +18,7 @@ import net.minecraft.world.item.equipment.Equippable;
 import net.minecraft.world.item.equipment.trim.ArmorTrim;
 
 import javax.imageio.ImageIO;
+import java.awt.color.ColorSpace;
 import java.awt.image.BufferedImage;
 import java.awt.image.Raster;
 import java.io.*;
@@ -22,12 +26,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class TextureCache {
     private static final Map<CacheKey, CustomModelData> ARMOR_CACHE = new ConcurrentHashMap<>();
     private static final Map<CacheKey, CustomModelData> TRIM_CACHE = new ConcurrentHashMap<>();
-    private static List<Integer> PALETTE_KEY;
+    private static final Map<Identifier, Optional<EquipmentAsset>> EQUIPMENT_CACHE = new ConcurrentHashMap<>();
+    private static final Map<Identifier, List<Integer>> PALETTE_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, Identifier> BASE_PALETTE_CACHE = new ConcurrentHashMap<>();
+    private static final Identifier DEFAULT_BASE_PALETTE = Identifier.withDefaultNamespace("trim_base");
 
     public static CustomModelData armorCustomModelData(MinecraftSkinParser.BodyPart part, ItemStack itemStack, boolean inner) {
         if (!itemStack.has(DataComponents.EQUIPPABLE))
@@ -51,7 +59,7 @@ public class TextureCache {
             return cachedData;
         }
 
-        EquipmentAsset asset = loadEquipmentAsset(loc);
+        EquipmentAsset asset = equipmentAsset(loc);
         if (asset == null)
             return CustomModelData.EMPTY;
 
@@ -90,6 +98,10 @@ public class TextureCache {
         return result;
     }
 
+    private static EquipmentAsset equipmentAsset(Identifier loc) {
+        return EQUIPMENT_CACHE.computeIfAbsent(loc, l -> Optional.ofNullable(loadEquipmentAsset(l))).orElse(null);
+    }
+
     private static EquipmentAsset loadEquipmentAsset(Identifier loc) {
         String path = String.format("assets/%s/equipment/%s.json", loc.getNamespace(), loc.getPath());
         byte[] jsonBytes = Danse.RESOURCEPACK_BUILDER.getDataOrSource(path);
@@ -103,36 +115,56 @@ public class TextureCache {
         }
     }
 
+    /** A palette by id, as 26.3 keeps them: {@code trim_base} and {@code trim/gold} under {@code textures/palettes/}. Empty when missing. */
+    private static List<Integer> palette(Identifier id) {
+        return PALETTE_CACHE.computeIfAbsent(id, TextureCache::loadPaletteData);
+    }
+
     private static List<Integer> loadPaletteData(Identifier id) {
-        String pngPath = String.format("assets/%s/textures/trims/color_palettes/%s.png", id.getNamespace(), id.getPath());
+        String pngPath = String.format("assets/%s/textures/palettes/%s.png", id.getNamespace(), id.getPath());
         byte[] pngBytes = Danse.RESOURCEPACK_BUILDER.getDataOrSource(pngPath);
         if (pngBytes == null) {
-            return null;
+            return List.of();
         }
 
-        try (InputStream in = new ByteArrayInputStream(pngBytes)) {
+        try {
+            BufferedImage img = readImage(pngBytes);
             List<Integer> colors = new IntArrayList();
-            BufferedImage img = ImageIO.read(in);
-            Raster raster = img.getRaster();
-            boolean grayscale = raster.getNumBands() == 1;
             for (int i = 0; i < img.getWidth(); i++) {
-                if (grayscale) {
-                    int r = raster.getSample(i, 0, 0);
-                    int rgba = (0xFF << 24) | (r << 16) | (r << 8) | r;
-                    colors.add(rgba);
-                } else {
-                    int r = raster.getSample(i, 0, 0);
-                    int g = raster.getSample(i, 0, 1);
-                    int b = raster.getSample(i, 0, 2);
-                    int rgba = (0xFF << 24) | (r << 16) | (g << 8) | b;
-                    colors.add(rgba);
-                }
+                colors.add(img.getRGB(i, 0) & 0xFFFFFF);
             }
-
             return colors;
         } catch (IOException e) {
             throw new UncheckedIOException("Error reading PNG: " + pngPath, e);
         }
+    }
+
+    /**
+     * A PNG as its stored colors. Java treats grey PNGs as linear and brightens them through
+     * {@link BufferedImage#getRGB}, but most vanilla trim patterns are grey with alpha and are
+     * keyed on their stored values, so a grey image is copied sample by sample instead.
+     */
+    static BufferedImage readImage(byte[] pngBytes) throws IOException {
+        BufferedImage img;
+        try (InputStream in = new ByteArrayInputStream(pngBytes)) {
+            img = ImageIO.read(in);
+        }
+        if (img == null) throw new IOException("Not an image");
+        if (img.getColorModel().getColorSpace().getType() != ColorSpace.TYPE_GRAY) return img;
+
+        Raster raster = img.getRaster();
+        int bands = raster.getNumBands();
+        int greyMax = (1 << raster.getSampleModel().getSampleSize(0)) - 1;
+        int alphaMax = bands > 1 ? (1 << raster.getSampleModel().getSampleSize(1)) - 1 : 1;
+        BufferedImage out = new BufferedImage(img.getWidth(), img.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < img.getHeight(); y++) {
+            for (int x = 0; x < img.getWidth(); x++) {
+                int v = raster.getSample(x, y, 0) * 255 / greyMax;
+                int a = bands > 1 ? raster.getSample(x, y, 1) * 255 / alphaMax : 255;
+                out.setRGB(x, y, (a << 24) | (v << 16) | (v << 8) | v);
+            }
+        }
+        return out;
     }
 
     private static CustomModelData loadArmorTextureData(MinecraftSkinParser.BodyPart part, EquipmentAsset.TextureEntry textureEntry, DyedItemColor itemColor, String folder) {
@@ -143,8 +175,8 @@ public class TextureCache {
             return CustomModelData.EMPTY;
         }
 
-        try (InputStream in = new ByteArrayInputStream(pngBytes)) {
-            BufferedImage img = ImageIO.read(in);
+        try {
+            BufferedImage img = readImage(pngBytes);
             List<Integer> colors = new ArrayList<>();
             List<Boolean> alphas = new ArrayList<>();
 
@@ -178,8 +210,8 @@ public class TextureCache {
             return CustomModelData.EMPTY;
         }
 
-        try (InputStream in = new ByteArrayInputStream(pngBytes)) {
-            BufferedImage img = ImageIO.read(in);
+        try {
+            BufferedImage img = readImage(pngBytes);
             List<Integer> colors = new IntArrayList();
             List<Boolean> alphas = new BooleanArrayList();
 
@@ -203,39 +235,66 @@ public class TextureCache {
         ArmorTrim trim = itemStack.get(DataComponents.TRIM);
         assert trim != null;
 
-        var materialId = Identifier.parse(trim.material().getRegisteredName());
         var patternId = trim.pattern().value().assetId();
+        String folder = inner ? "humanoid_leggings" : "humanoid";
 
         CacheKey key = new CacheKey(patternId, part, inner);
-        CustomModelData cachedData = TRIM_CACHE.get(key);
-        if (cachedData != null) {
-            return tinted(new CustomModelData(cachedData.floats(), new BooleanArrayList(cachedData.flags()), cachedData.strings(), new IntArrayList(cachedData.colors())), materialId);
-        }
+        CustomModelData data = TRIM_CACHE.computeIfAbsent(key, k -> loadTrimTextureData(part, patternId, folder));
+        if (data == CustomModelData.EMPTY)
+            return data;
 
-        if (PALETTE_KEY == null) PALETTE_KEY = loadPaletteData(Identifier.withDefaultNamespace("trim_palette"));
-
-        String folder;
-        if (inner) {
-            folder = "humanoid_leggings";
-        } else {
-            folder = "humanoid";
-        }
-
-        CustomModelData data = loadTrimTextureData(part, patternId, folder);
-        TRIM_CACHE.put(key, data);
-
-        return tinted(new CustomModelData(data.floats(), new BooleanArrayList(data.flags()), data.strings(), new IntArrayList(data.colors())), materialId);
+        List<Integer> base = palette(basePalette(patternId, folder));
+        List<Integer> colored = palette(materialPalette(itemStack, trim));
+        return tinted(new CustomModelData(data.floats(), new BooleanArrayList(data.flags()), data.strings(), new IntArrayList(data.colors())), base, colored);
     }
 
-    private static CustomModelData tinted(CustomModelData data, Identifier materialId) {
-        List<Integer> coloredPalette = loadPaletteData(materialId);
-        if (coloredPalette != null) {
-            for (int i = 0; i < data.colors().size(); i++) {
-                if (data.getBoolean(i) == Boolean.TRUE) {
-                    var color = data.getColor(i);
-                    var paletteIndex = PALETTE_KEY.indexOf(color);
-                    if (paletteIndex != -1) data.colors().set(i, coloredPalette.get(paletteIndex));
-                }
+    /** The palette a pattern is keyed on, named by its {@code .png.mcmeta}; vanilla's all say {@code trim_base}. */
+    private static Identifier basePalette(Identifier patternId, String folder) {
+        String mcmetaPath = String.format("assets/%s/textures/trims/entity/%s/%s.png.mcmeta", patternId.getNamespace(), folder, patternId.getPath());
+        return BASE_PALETTE_CACHE.computeIfAbsent(mcmetaPath, p -> {
+            byte[] bytes = Danse.RESOURCEPACK_BUILDER.getDataOrSource(p);
+            if (bytes == null) return DEFAULT_BASE_PALETTE;
+            try {
+                JsonObject palette = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject().getAsJsonObject("palette");
+                if (palette != null && palette.has("base_palette"))
+                    return Identifier.parse(palette.get("base_palette").getAsString());
+            } catch (RuntimeException e) {
+                Danse.LOGGER.warn("Unreadable trim metadata {}", p, e);
+            }
+            return DEFAULT_BASE_PALETTE;
+        });
+    }
+
+    /** The material's palette, or the armor's override for it (gold on gold armor takes {@code trim/gold_darker}). */
+    private static Identifier materialPalette(ItemStack itemStack, ArmorTrim trim) {
+        Equippable eq = itemStack.get(DataComponents.EQUIPPABLE);
+        EquipmentAsset asset = eq == null || eq.assetId().isEmpty() ? null : equipmentAsset(eq.assetId().get().identifier());
+        if (asset != null && asset.trimOverrides != null) {
+            for (EquipmentAsset.TrimOverride override : asset.trimOverrides) {
+                if (override.palette == null || override.when == null) continue;
+                if (override.when.material != null && !is(trim.material(), override.when.material)) continue;
+                if (override.when.pattern != null && !is(trim.pattern(), override.when.pattern)) continue;
+                return Identifier.parse(override.palette);
+            }
+        }
+        return trim.material().value().paletteId();
+    }
+
+    private static boolean is(Holder<?> holder, String id) {
+        return holder.unwrapKey().map(k -> k.identifier().equals(Identifier.parse(id))).orElse(false);
+    }
+
+    private static CustomModelData tinted(CustomModelData data, List<Integer> base, List<Integer> colored) {
+        if (base.isEmpty() || colored.isEmpty())
+            return data;
+
+        for (int i = 0; i < data.colors().size(); i++) {
+            if (data.getBoolean(i) == Boolean.TRUE) {
+                var color = data.getColor(i);
+                if (color == null) continue;
+                var paletteIndex = base.indexOf(color & 0xFFFFFF);
+                if (paletteIndex != -1 && paletteIndex < colored.size())
+                    data.colors().set(i, 0xFF000000 | colored.get(paletteIndex));
             }
         }
 

@@ -4,6 +4,8 @@ import com.google.gson.annotations.SerializedName;
 
 public class EquipmentAsset {
     public Layers layers;
+    @SerializedName("trim_overrides")
+    public TrimOverride[] trimOverrides;
 
     public static class Layers {
         public TextureEntry[] humanoid;
@@ -18,6 +20,17 @@ public class EquipmentAsset {
         public static class Dyeable {
             @SerializedName("color_when_undyed")
             public int colorWhenUndyed;
+        }
+    }
+
+    /** A trim drawn on this armor with another palette, such as gold on gold taking {@code trim/gold_darker}. */
+    public static class TrimOverride {
+        public String palette;
+        public When when;
+
+        public static class When {
+            public String material;
+            public String pattern;
         }
     }
 }
